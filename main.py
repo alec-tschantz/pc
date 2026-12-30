@@ -1,10 +1,8 @@
 """Character-level nanoGPT on Tiny Shakespeare."""
 
-import argparse
+import sys
 from functools import partial
-from math import isfinite
 from pathlib import Path
-from time import perf_counter
 from urllib.request import urlretrieve
 
 import equinox as eqx
@@ -82,9 +80,9 @@ class GPT(eqx.Module):
         return jnp.einsum("td,vd->tv", vmap(self.norm)(x), self.token)
 
 
-def objective(model, x, y, key, args):
+def objective(model, x, y, key, mode):
     """Infer activations, then learn at fixed activations."""
-    if args.mode == "bp":
+    if mode == "bp":
         return loss(model(x, key), y).mean()
 
     def energy(z):
@@ -92,9 +90,9 @@ def objective(model, x, y, key, args):
         return error + loss(output, y).sum()
 
     def update(_, z):
-        return jax.tree.map(lambda a, g: a - args.lr * g, z, eqx.filter_grad(energy)(z))
+        return jax.tree.map(lambda a, g: a - 1e-6 * g, z, eqx.filter_grad(energy)(z))
 
-    z = lax.fori_loop(0, args.steps, update, pc.init(model, x, key))
+    z = lax.fori_loop(0, 16, update, pc.init(model, x, key))
     return energy(lax.stop_gradient(z)) / T
 
 
@@ -122,65 +120,48 @@ def _optimizer():
     return optax.chain(optax.clip_by_global_norm(1.0), adam)
 
 
-def main(args, data):
-    """Train on random windows, as in nanoGPT."""
-    params, static = eqx.partition(GPT(jr.key(args.seed)), eqx.is_inexact_array)
+def main(mode="pc"):
+    """Train on random windows of Tiny Shakespeare."""
+    if mode not in ("bp", "pc"):
+        raise ValueError("Choose bp or pc")
+    train, val = _data()
+    params, static = eqx.partition(GPT(jr.key(1337)), eqx.is_inexact_array)
     tx = _optimizer()
     state = tx.init(params)
 
     @eqx.filter_grad
-    def grad(p, idx, x, y, k):
-        batched = vmap(objective, (None, 0, 0, 0, None))
-        return batched(eqx.combine(p, static), x[idx], y[idx], k[idx], args).mean()
+    def grad(p, batch):
+        model = eqx.combine(p, static)
+        x, y, key = batch
+        return vmap(objective, (None, 0, 0, 0, None))(model, x, y, key, mode).mean()
 
     def step(carry, key):
         p, s = carry
-        sample, dropkey = jr.split(key)
-        x, y = _batch(data[0], sample)
-        k = jr.split(dropkey, B)
-        batches = jnp.arange(B).reshape(-1, args.micro)
-        gs = lax.map(lambda i: grad(p, i, x, y, k), batches)
-        g = jax.tree.map(lambda v: v.mean(0), gs)
+        sample, dropout = jr.split(key)
+        x, y = _batch(train, sample)
+        batch = (x, y, jr.split(dropout, B))
+        size = 8 if mode == "pc" else B
+        chunks = jax.tree.map(lambda a: a.reshape(-1, size, *a.shape[1:]), batch)
+        gs = lax.map(partial(grad, p), chunks)
+        g = jax.tree.map(lambda a: a.mean(0), gs)
         updates, s = tx.update(g, s, p)
         return (eqx.apply_updates(p, updates), s), None
 
     @jax.jit
-    def epoch(carry, keys):
-        return lax.scan(step, carry, keys)[0]
+    def epoch(carry, keys, eval_key):
+        (p, s), _ = lax.scan(step, carry, keys)
 
-    @jax.jit
-    def validate(p, keys):
-        def score(k):
-            x, y = _batch(data[1], k)
+        def score(key):
+            x, y = _batch(val, key)
             return loss(vmap(eqx.combine(p, static))(x), y).mean()
 
-        return lax.map(score, keys).mean()
+        return (p, s), lax.map(score, jr.split(eval_key, 200)).mean()
 
-    keys = jr.split(jr.key(args.seed + 1), args.iters)
-    start, losses = perf_counter(), []
-    for i in range(0, args.iters + 1, args.every):
-        if i:
-            params, state = epoch((params, state), keys[i - args.every : i])
-        value = float(validate(params, jr.split(jr.key(100000 + i), args.evals)))
-        print(args.mode, i, f"{value:.6f}", f"{perf_counter() - start:.2f}s", flush=True)
-        if not isfinite(value) or (len(losses) >= 2 and value > losses[-1] > losses[-2]):
-            break
-        losses.append(value)
+    keys = jr.split(jr.key(1338), (20, 250))
+    for i, batch_keys in enumerate(keys, 1):
+        (params, state), value = epoch((params, state), batch_keys, jr.key(100000 + i * 250))
+        print(i * 250, float(value))
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["bp", "pc"])
-    defaults = {
-        "iters": 5000, "every": 250, "evals": 200, "seed": 1337, "steps": 16, "lr": 1e-6, "micro": 0
-    }
-    for name, default in defaults.items():
-        parser.add_argument("--" + name, type=type(default), default=default)
-    parser.add_argument("--tiny", action="store_true")
-    config = parser.parse_args()
-    if config.tiny:
-        B, T, D, H, L = 8, 32, 64, 2, 2
-    config.micro = config.micro or (B if config.mode == "bp" else 8)
-    if config.iters % config.every or B % config.micro:
-        parser.error("every must divide iters and micro must divide the batch size")
-    main(config, _data())
+    main(*sys.argv[1:])
