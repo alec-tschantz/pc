@@ -1,6 +1,6 @@
 # pc
 
-Train on Tiny Shakespeare with `uv run main.py pc` or `uv run main.py bp`. Add `--extra gpu` after `uv run` for CUDA.
+Run `uv run main.py` to compare predictive coding and backpropagation on MNIST.
 
 ```python
 def descend(f, x, lr):
@@ -8,19 +8,21 @@ def descend(f, x, lr):
     return eqx.apply_updates(x, jax.tree.map(lambda g: -lr * g, grad))
 
 
-model = MyTransformer(key=jr.key(0))
+model = eqx.nn.MLP(
+    784, 10, 64, 2, use_bias=False, use_final_bias=False, key=jr.key(0)
+)
 for x, y in train_loader:
     def energy(m, z):
         error, output = pc.energy(z, jax.vmap(m), x)
-        return error + loss(output, y)
+        return error + loss(output, y).sum()
 
-    # Start from the forward pass.
+    # Initialise from the forward pass.
     z = pc.init(jax.vmap(model), x)
 
-    # Infer activations with the weights fixed.
+    # Infer activations at fixed weights.
     for _ in range(16):
-        z = descend(lambda h: energy(model, h), z, lr=1e-6)
+        z = descend(lambda h: energy(model, h), z, lr=0.15)
 
-    # Update the weights with the activations fixed.
-    model = descend(lambda m: energy(m, z), model, lr=1e-3)
+    # Update the weights at fixed activations.
+    model = descend(lambda m: energy(m, z), model, lr=0.1 / len(x))
 ```
