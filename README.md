@@ -2,8 +2,6 @@
 
 Train on Tiny Shakespeare with `uv run main.py pc` or `uv run main.py bp`. Add `--extra gpu` after `uv run` for CUDA.
 
-One epoch with a batched loss and simple gradient descent looks like this. [main.py](main.py) uses JIT and AdamW for the weights.
-
 ```python
 def descend(f, x, lr):
     grad = eqx.filter_grad(f)(x)
