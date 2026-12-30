@@ -14,8 +14,13 @@ for x, y in train_loader:
         error, output = pc.energy(z, jax.vmap(m), x)
         return error + loss(output, y)
 
+    # Start from the forward pass.
     z = pc.init(jax.vmap(model), x)
+
+    # Infer activations with the weights fixed.
     for _ in range(16):
         z = descend(lambda h: energy(model, h), z, lr=1e-6)
+
+    # Update the weights with the activations fixed.
     model = descend(lambda m: energy(m, z), model, lr=1e-3)
 ```
