@@ -1,29 +1,28 @@
 # pc
 
-Run `uv run main.py` to compare predictive coding and backpropagation on MNIST.
+Predictive coding in 50 lines of JAX.
 
 ```python
-model = eqx.nn.MLP(
-    784, 10, 128, 2, use_bias=False, use_final_bias=False, key=jr.key(0)
-)
-adam = optax.adam(1e-3)
-state = adam.init(eqx.filter(model, eqx.is_inexact_array))
+import equinox as eqx
+import jax
+import optax
 
-for x, y in train_loader:
+import pc
+
+
+def gradients(model, x, y):
     def energy(m, z):
-        error, output = jax.vmap(pc.energy, (0, None, 0))(z, m, x)
-        return (error + loss(output, y)).sum()
-
-    # Initialise from the forward pass.
-    z = jax.vmap(pc.init, (None, 0))(model, x)
+        error, output = pc.energy(z, m, x)
+        return error + optax.softmax_cross_entropy_with_integer_labels(output, y)
 
     # Infer activations at fixed weights.
+    z = pc.init(model, x)
     for _ in range(16):
         dz = eqx.filter_grad(lambda h: energy(model, h))(z)
         z = jax.tree.map(lambda a, g: a - 0.1 * g, z, dz)
 
-    # Update the weights at fixed activations.
-    dw = eqx.filter_grad(lambda m: energy(m, z) / len(x))(model)
-    updates, state = adam.update(dw, state)
-    model = eqx.apply_updates(model, updates)
+    # Differentiate at fixed activations.
+    return eqx.filter_grad(energy)(model, z)
 ```
+
+Run `uv run main.py` for the [MNIST comparison](main.py).
