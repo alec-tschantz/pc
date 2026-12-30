@@ -11,22 +11,20 @@ from jax import random as jr
 
 import pc
 
+optimizer = optax.adam(1e-3)
 loss = optax.softmax_cross_entropy_with_integer_labels
 
 
 def mnist():
-    """Load the standard training and test splits."""
+    """Reserve the last 10,000 training images for validation."""
     path = Path.home() / ".keras/datasets/mnist.npz"
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         urlretrieve("https://storage.googleapis.com/tensorflow/tf-keras-datasets/mnist.npz", path)
     with np.load(path) as data:
-
-        def split(name):
-            x = data[f"x_{name}"].reshape(-1, 784).astype(np.float32) / 255
-            return jax.device_put((x, data[f"y_{name}"]))
-
-        return split("train"), split("test")
+        x = np.asarray(data["x_train"], np.float32).reshape(-1, 784) / 255
+        y = np.asarray(data["y_train"])
+    return jax.device_put(((x[:50000], y[:50000]), (x[50000:], y[50000:])))
 
 
 def energy(z, model, x, y):
@@ -40,39 +38,43 @@ def predictive(model, x, y):
 
     def update(_, z):
         grad = eqx.filter_grad(energy)(z, model, x, y)
-        return jax.tree.map(lambda a, g: a - 0.15 * g, z, grad)
+        return jax.tree.map(lambda a, g: a - 0.1 * g, z, grad)
 
     z = jax.lax.fori_loop(0, 16, update, pc.init(model, x))
     return energy(jax.lax.stop_gradient(z), model, x, y)
 
 
 @eqx.filter_jit
-def epoch(model, objective, data, key):
-    """Run one shuffled epoch of minibatch gradient descent."""
+def epoch(model, state, objective, data, batches):
+    """Run one epoch of minibatch updates."""
     x, y = data
     params, static = eqx.partition(model, eqx.is_inexact_array)
     batched = jax.vmap(objective, (None, 0, 0))
 
-    def step(p, idx):
-        def mean_loss(q):
-            return batched(eqx.combine(q, static), x[idx], y[idx]).mean()
+    @eqx.filter_grad
+    def gradient(p, idx):
+        return batched(eqx.combine(p, static), x[idx], y[idx]).mean()
 
-        grad = eqx.filter_grad(mean_loss)(p)
-        return jax.tree.map(lambda a, g: a - 0.1 * g, p, grad), None
+    def step(carry, idx):
+        p, s = carry
+        updates, s = optimizer.update(gradient(p, idx), s)
+        return (eqx.apply_updates(p, updates), s), None
 
-    batches = jr.permutation(key, len(x)).reshape(-1, 200)
-    params, _ = jax.lax.scan(step, params, batches)
-    return eqx.combine(params, static)
+    (params, state), _ = jax.lax.scan(step, (params, state), batches)
+    return eqx.combine(params, static), state
 
 
 def main():
-    """Compare both methods from the same initialisation."""
+    """Compare both methods from the same initialisation and minibatches."""
     train, (x, y) = mnist()
-    initial = eqx.nn.MLP(784, 10, 64, 2, use_bias=False, use_final_bias=False, key=jr.key(0))
+    initial = eqx.nn.MLP(784, 10, 128, 2, use_bias=False, use_final_bias=False, key=jr.key(0))
     for name, objective in [("pc", predictive), ("bp", lambda m, x, y: loss(m(x), y))]:
         model = initial
-        for i in range(5):
-            model = epoch(model, objective, train, jr.key(i + 1))
+        state = optimizer.init(eqx.filter(model, eqx.is_inexact_array))
+        rng = np.random.default_rng(0)
+        for i in range(10):
+            batches = rng.permutation(len(train[0])).reshape(-1, 200)
+            model, state = epoch(model, state, objective, train, batches)
             accuracy = (jax.vmap(model)(x).argmax(-1) == y).mean()
             print(name, i + 1, f"{accuracy:.2%}")
 
